@@ -1,0 +1,34 @@
+[Unit]
+Description=Parking Telegram Bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+TimeoutStartSec=60s
+User=parking
+Group=parking
+StateDirectory=parking-bot
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/parking-bot
+EnvironmentFile=/etc/parking-bot/parking.env
+ExecStart=/usr/local/bin/parking-bot -require-db
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

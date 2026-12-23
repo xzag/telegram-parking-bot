@@ -2,51 +2,56 @@ APP_NAME := parking-bot
 
 GOOS ?= linux
 GOARCH ?= amd64
+BUILD = CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -trimpath -buildvcs=false -ldflags="-s -w"
+ARCHIVE = $(APP_NAME)-$(GOOS)-$(GOARCH).tar.gz
+RELEASE_FILES := LICENSE README.MD MIGRATION.md scripts/deploy.sh packaging/parking-bot.service packaging/parking.env.example
 
-.PHONY: build
+.PHONY: build run tidy test check clean deploy install restart logs status package release
 build:
-	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -o $(APP_NAME) ./cmd/bot
+	$(BUILD) -o $(APP_NAME) ./cmd/bot
 
-.PHONY: run
 run:
 	go run ./cmd/bot
 
-.PHONY: tidy
 tidy:
 	go mod tidy
 
-.PHONY: test
 test:
 	go test ./...
 
-.PHONY: clean
+check:
+	go mod verify
+	go vet ./...
+	go test -race ./...
+	bash -n scripts/deploy.sh
+	bash -n scripts/check-release.sh
+
 clean:
-	rm -f $(APP_NAME)
+	rm -f $(APP_NAME) dist/linux-*/$(APP_NAME) dist/$(APP_NAME)-linux-*.tar.gz dist/$(APP_NAME)-linux-*.tar.gz.sha256
 
-.PHONY: deploy
-deploy: build
-	scp $(APP_NAME) root@$(SERVER):/tmp/$(APP_NAME)
+deploy: package
+	@test -n "$(SERVER)" || { echo "Set SERVER to the SSH destination"; exit 1; }
+	scp dist/$(ARCHIVE) dist/$(ARCHIVE).sha256 "$(SERVER):"
 
-.PHONY: install
-install:
-	sudo systemctl stop parking-bot
-	sudo cp $(APP_NAME) /opt/parking-bot/$(APP_NAME)
-	sudo chown parking:parking /opt/parking-bot/$(APP_NAME)
-	sudo chmod +x /opt/parking-bot/$(APP_NAME)
-	sudo systemctl start parking-bot
+install: build
+	sudo ./scripts/deploy.sh install
 
-.PHONY: restart
 restart:
 	sudo systemctl restart parking-bot
 
-.PHONY: logs
 logs:
 	journalctl -u parking-bot -f
 
-.PHONY: status
 status:
 	systemctl status parking-bot
 
-.PHONY: package
-package: build
-	tar -czf parking-bot-linux-amd64.tar.gz parking-bot README.md
+package:
+	mkdir -p dist/$(GOOS)-$(GOARCH)
+	$(BUILD) -o dist/$(GOOS)-$(GOARCH)/$(APP_NAME) ./cmd/bot
+	tar --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' --mtime=@0 -czf dist/$(ARCHIVE) $(RELEASE_FILES) -C dist/$(GOOS)-$(GOARCH) $(APP_NAME)
+	cd dist && sha256sum $(ARCHIVE) > $(ARCHIVE).sha256
+	./scripts/check-release.sh $(ARCHIVE)
+
+release:
+	$(MAKE) package GOOS=linux GOARCH=amd64
+	$(MAKE) package GOOS=linux GOARCH=arm64

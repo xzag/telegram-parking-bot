@@ -1,18 +1,36 @@
-# sqlite
-*.db
-*.db-shm
-*.db-wal
-
-# env
+# Local configuration, credentials and database files
 .env
-.env.local
+.env.*
+*.env
+*.env.*
+!packaging/parking.env.example
+*.pem
+*.key
+*.db
+*.db-*
+*.db.*
+*.sqlite
+*.sqlite-*
+*.sqlite.*
+*.sqlite3
+*.sqlite3-*
+*.sqlite3.*
+*.sql
+*.sql.gz
+*.bak
+*.backup
+*.log
+.parking-*.tmp
+.parking-restore.*
+parking-transfer/
+/backups/
+/private/
 
-# IDE
+# Editors and Go
 .idea/
 .vscode/
-
-# vendor
 vendor/
-
-# binaries
 parking-bot
+/dist/
+*.tar.gz
+*.tar.gz.sha256

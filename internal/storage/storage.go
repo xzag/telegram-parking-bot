@@ -5,7 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"time"
+	_ "time/tzdata"
 
 	_ "modernc.org/sqlite"
 )
@@ -16,43 +20,124 @@ var (
 	ErrBookingNotFound   = errors.New("booking not found")
 	ErrSpotNotFound      = errors.New("spot not found")
 	ErrBookingClosed     = errors.New("booking is closed")
+	ErrStaleDate         = errors.New("booking date has changed")
 )
 
 type Storage struct {
 	db  *sql.DB
 	loc *time.Location
+	now func() time.Time
 }
 
 type SpotState struct {
 	SpotNumber string
+	BookingID  sql.NullString
 	UserID     sql.NullInt64
 	UserName   sql.NullString
 	Username   sql.NullString
 }
 
-func New(path string) (*Storage, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)")
+type Day struct {
+	Date  string
+	Open  bool
+	Spots []SpotState
+}
+
+func connect(path, mode string) (*sql.DB, error) {
+	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
 	}
-
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
+	db, err := sql.Open("sqlite", u.String()+"?mode="+mode+"&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_txlock=immediate")
+	if err != nil {
+		return nil, err
+	}
 	db.SetMaxOpenConns(1)
+	return db, nil
+}
 
+const requiredColumns = `SELECT b.id, b.booking_date, b.spot_number, b.telegram_id,
+	u.telegram_id, u.name, u.username, s.number, s.active
+	FROM bookings b, users u, spots s LIMIT 0`
+
+const insertBooking = `
+INSERT INTO bookings(id, booking_date, spot_number, telegram_id)
+VALUES (lower(hex(randomblob(16))), ?, ?, ?)
+ON CONFLICT(booking_date, spot_number) DO NOTHING
+ON CONFLICT(booking_date, telegram_id) DO NOTHING
+`
+
+func checkSchema(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, requiredColumns); err != nil {
+		return err
+	}
+	// Preparing this statement without executing it also verifies that both
+	// ON CONFLICT targets have matching unique constraints.
+	_, err := db.ExecContext(ctx, "EXPLAIN "+insertBooking, "", "", 0)
+	return err
+}
+
+// Never attach a newly created database to leftover journals of another file.
+func checkNoJournals(path string) error {
+	for _, suffix := range []string{"-shm", "-wal", "-journal"} {
+		if _, err := os.Lstat(path + suffix); err == nil {
+			return fmt.Errorf("existing SQLite sidecar: %s%s", path, suffix)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+type OpenMode int
+
+const (
+	OpenOrCreate OpenMode = iota
+	ExistingOnly
+	CreateOnly
+)
+
+// Open can bootstrap a fresh installation. On a replacement server a missing
+// file must instead abort startup, before Telegram can deliver any updates.
+func Open(path string, mode OpenMode) (*Storage, error) {
 	loc, err := time.LoadLocation("Asia/Novosibirsk")
 	if err != nil {
 		return nil, err
 	}
-
-	s := &Storage{
-		db:  db,
-		loc: loc,
-	}
-
-	if err := s.migrate(context.Background()); err != nil {
-		_ = db.Close()
+	_, err = os.Stat(path)
+	fresh := mode == CreateOnly || (errors.Is(err, os.ErrNotExist) && mode == OpenOrCreate)
+	if fresh {
+		if err := checkNoJournals(path); err != nil {
+			return nil, err
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return nil, err
+		}
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
 		return nil, err
 	}
-
+	db, err := connect(path, "rw")
+	if err != nil {
+		return nil, err
+	}
+	s := &Storage{db: db, loc: loc, now: time.Now}
+	if fresh {
+		err = s.migrate(context.Background())
+	} else {
+		err = checkSchema(context.Background(), db)
+	}
+	if err == nil {
+		_, err = db.Exec("PRAGMA journal_mode=WAL")
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open parking database: %w", err)
+	}
 	return s, nil
 }
 
@@ -91,26 +176,24 @@ CREATE INDEX IF NOT EXISTS idx_bookings_date ON bookings(booking_date);
 }
 
 func (s *Storage) SyncSpots(ctx context.Context, spots []string) error {
+	if len(spots) == 0 {
+		return errors.New("empty parking spot list")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
+	defer tx.Rollback()
 
-	_, err = tx.ExecContext(ctx, `UPDATE spots SET active = 0`)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE spots SET active = 0`); err != nil {
 		return err
 	}
-
 	for _, spot := range spots {
-		_, err := tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 INSERT INTO spots(number, active)
 VALUES (?, 1)
 ON CONFLICT(number) DO UPDATE SET active = 1
-`, spot)
-		if err != nil {
+`, spot); err != nil {
 			return err
 		}
 	}
@@ -118,29 +201,35 @@ ON CONFLICT(number) DO UPDATE SET active = 1
 	return tx.Commit()
 }
 
-func (s *Storage) BookToday(ctx context.Context, spotNumber string, telegramID int64, username string, name string) error {
-	if !s.isBookingOpenNow() {
+// Take the time once so that the date and the opening rule agree at midnight.
+func (s *Storage) day() Day {
+	now := s.now().In(s.loc)
+	return Day{Date: now.Format(time.DateOnly), Open: now.Hour() >= 6}
+}
+
+func (s *Storage) BookToday(ctx context.Context, date, spotNumber string, telegramID int64, username, name string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	day := s.day()
+	if date != day.Date {
+		return ErrStaleDate
+	}
+	if !day.Open {
 		return ErrBookingClosed
 	}
 
-	date := s.today()
-
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{})
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
-
-	var spotExists int
+	var active bool
 	err = tx.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM spots WHERE number = ? AND active = 1
-`, spotNumber).Scan(&spotExists)
+SELECT EXISTS(SELECT 1 FROM spots WHERE number = ? AND active = 1)
+`, spotNumber).Scan(&active)
 	if err != nil {
 		return err
 	}
-	if spotExists == 0 {
+	if !active {
 		return ErrSpotNotFound
 	}
 
@@ -155,172 +244,78 @@ ON CONFLICT(telegram_id) DO UPDATE SET
 		return err
 	}
 
-	_, err = tx.ExecContext(ctx, `
-INSERT INTO bookings(id, booking_date, spot_number, telegram_id)
-VALUES (?, ?, ?, ?)
-`, fmt.Sprintf("%d-%s", time.Now().UnixNano(), spotNumber), date, spotNumber, telegramID)
-
+	// Handle only the two expected conflicts. Other database failures must surface.
+	res, err := tx.ExecContext(ctx, insertBooking, date, spotNumber, telegramID)
 	if err != nil {
-		if isConstraintError(err) {
-			var userSpot string
-
-			err2 := tx.QueryRowContext(ctx, `
-SELECT spot_number
-FROM bookings
-WHERE booking_date = ? AND telegram_id = ?
-`, date, telegramID).Scan(&userSpot)
-
-			if err2 == nil {
-				return ErrUserAlreadyBooked
-			}
-
-			return ErrSpotAlreadyBooked
-		}
-
 		return err
 	}
-
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		var booked bool
+		err := tx.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM bookings WHERE booking_date = ? AND telegram_id = ?)
+`, date, telegramID).Scan(&booked)
+		if err != nil {
+			return err
+		}
+		if booked {
+			return ErrUserAlreadyBooked
+		}
+		return ErrSpotAlreadyBooked
+	}
 	return tx.Commit()
 }
 
-func (s *Storage) CancelToday(ctx context.Context, telegramID int64) (string, error) {
-	date := s.today()
-
-	tx, err := s.db.BeginTx(ctx, nil)
+// A stale keyboard must never cancel a replacement booking, even for the same spot.
+func (s *Storage) CancelToday(ctx context.Context, telegramID int64, bookingID string) error {
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM bookings WHERE booking_date = ? AND telegram_id = ? AND id = ?
+`, s.day().Date, telegramID, bookingID)
 	if err != nil {
-		return "", err
+		return err
 	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
-
-	var spot string
-	err = tx.QueryRowContext(ctx, `
-SELECT spot_number
-FROM bookings
-WHERE booking_date = ? AND telegram_id = ?
-`, date, telegramID).Scan(&spot)
-
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrBookingNotFound
-	}
+	n, err := res.RowsAffected()
 	if err != nil {
-		return "", err
+		return err
 	}
-
-	_, err = tx.ExecContext(ctx, `
-DELETE FROM bookings
-WHERE booking_date = ? AND telegram_id = ?
-`, date, telegramID)
-	if err != nil {
-		return "", err
+	if n == 0 {
+		return ErrBookingNotFound
 	}
-
-	return spot, tx.Commit()
+	return nil
 }
 
-func (s *Storage) TodayState(ctx context.Context) ([]SpotState, error) {
+// Include a removed spot only for its owner so they can still cancel today's booking.
+func (s *Storage) TodayState(ctx context.Context, telegramID int64) (Day, error) {
+	day := s.day()
 	rows, err := s.db.QueryContext(ctx, `
-SELECT
-    s.number,
-    u.telegram_id,
-    u.name,
-    u.username
+SELECT s.number, b.id, b.telegram_id, u.name, u.username
 FROM spots s
 LEFT JOIN bookings b
     ON b.spot_number = s.number
    AND b.booking_date = ?
 LEFT JOIN users u
     ON u.telegram_id = b.telegram_id
-WHERE s.active = 1
+WHERE s.active = 1 OR b.telegram_id = ?
 ORDER BY CAST(s.number AS INTEGER), s.number
-`, s.today())
+`, day.Date, telegramID)
 	if err != nil {
-		return nil, err
+		return Day{}, err
 	}
-	defer func() {
-		_ = rows.Close()
-	}()
-
-	var result []SpotState
+	defer rows.Close()
 
 	for rows.Next() {
 		var item SpotState
 		if err := rows.Scan(
 			&item.SpotNumber,
+			&item.BookingID,
 			&item.UserID,
 			&item.UserName,
 			&item.Username,
 		); err != nil {
-			return nil, err
+			return Day{}, err
 		}
-		result = append(result, item)
+		day.Spots = append(day.Spots, item)
 	}
-
-	return result, rows.Err()
-}
-
-func (s *Storage) GetUserTodayBooking(ctx context.Context, telegramID int64) (string, bool, error) {
-	var spot string
-
-	err := s.db.QueryRowContext(ctx, `
-SELECT spot_number
-FROM bookings
-WHERE booking_date = ? AND telegram_id = ?
-`, s.today(), telegramID).Scan(&spot)
-
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-
-	return spot, true, nil
-}
-
-func (s *Storage) Now() time.Time {
-	return time.Now().In(s.loc)
-}
-
-func (s *Storage) today() string {
-	return s.Now().Format("2006-01-02")
-}
-
-func (s *Storage) IsBookingOpenNow() bool {
-	return s.isBookingOpenNow()
-}
-
-func (s *Storage) isBookingOpenNow() bool {
-	now := s.Now()
-	openAt := time.Date(
-		now.Year(),
-		now.Month(),
-		now.Day(),
-		6,
-		0,
-		0,
-		0,
-		s.loc,
-	)
-
-	return !now.Before(openAt)
-}
-
-func isConstraintError(err error) bool {
-	return err != nil && (contains(err.Error(), "constraint failed") ||
-		contains(err.Error(), "UNIQUE constraint failed"))
-}
-
-func contains(s, sub string) bool {
-	return len(sub) == 0 || len(s) >= len(sub) && stringContains(s, sub)
-}
-
-func stringContains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
+	return day, rows.Err()
 }

@@ -1,347 +1,130 @@
 # Parking Bot
 
-Telegram-бот для бронирования парковочных мест на текущий день.
+Telegram-бот для бронирования парковки на сегодня. Команды `/start` и `/parking` открывают список мест. Запись начинается в 06:00 по Новосибирску (`Asia/Novosibirsk`). Бот использует long polling, ему нужен исходящий HTTPS к Telegram. Открывать входящие порты для бота не требуется.
 
-## Возможности
+**Уже есть работающий бот?** Следуйте [инструкции по переносу с проверкой и откатом](MIGRATION.md). При переезде пропустите создание пустой базы.
 
-* Бронирование парковочного места через Telegram.
-* Одно место может быть забронировано только одним человеком.
-* Один человек может забронировать только одно место.
-* Отмена бронирования через интерфейс бота.
-* Отображение текущей занятости парковки.
-* Отображение имени и Telegram username владельца брони.
-* Автоматическое хранение истории бронирований.
-* Работа по времени Новосибирска (`Asia/Novosibirsk`).
-* Бронирование открывается ежедневно в 06:00.
+## Как это работает
 
-## Технологии
+* Любой пользователь бота может забронировать место. Участники видят имя и Telegram username владельца брони, если он задан. Проверки принадлежности к организации нет.
+* Один человек занимает одно место в день. Два уникальных ограничения SQLite предотвращают повторную бронь места и пользователя.
+* Зелёная кнопка бронирует, жёлтая отменяет свою бронь, красная показывает занятое место. «Обновить» перерисовывает список. Кнопки из старых сообщений могут потребовать обновления.
+* База хранит пользователей, места и историю бронирований. При отмене запись о брони удаляется. Прошлые дни не очищаются автоматически.
 
-* Go
-* SQLite
-* Telegram Bot API
-* systemd
+## Скачать релиз на Linux
 
-## Архитектура
+Нужны Bash, curl, GNU tar, sha256sum, systemd и права sudo. Подойдут Debian или Ubuntu. Go и отдельный сервер БД на VPS не нужны.
 
-```text
-Telegram
-    |
-    v
-Parking Bot (Go)
-    |
-    v
-SQLite
-```
-
-Бот использует Long Polling.
-
-Webhook, HTTPS, домен и внешний IP не требуются.
-
----
-
-## Создание Telegram-бота
-
-Открыть Telegram:
-
-```text
-@BotFather
-```
-
-Создать нового бота:
-
-```text
-/newbot
-```
-
-Задать имя:
-
-```text
-Parking Bot
-```
-
-Задать username:
-
-```text
-company_parking_bot
-```
-
-Получить токен:
-
-```text
-123456789:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-```
-
-Сохранить токен.
-
-Настроить команды:
-
-```text
-/setcommands
-```
-
-Список команд:
-
-```text
-parking - открыть парковку
-start - открыть парковку
-```
-
----
-
-## Сборка
-
-Локальная сборка Linux-бинарника:
+Выберите опубликованный тег на странице **Releases**. Подставьте имя публичного репозитория и тег вместо двух примеров. Запустите в Bash от обычного пользователя.
 
 ```bash
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o parking-bot ./cmd/bot
+repo=OWNER/REPOSITORY
+tag=v1.2.3
+(
+  set -euo pipefail
+  umask 077
+  case "$(uname -m)" in
+    x86_64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo "Unsupported CPU" >&2; exit 1 ;;
+  esac
+  archive="parking-bot-linux-$arch.tar.gz"
+  url="https://github.com/$repo/releases/download/$tag"
+  dir=$(mktemp -d "$HOME/parking-release.XXXXXXXX")
+  cd "$dir"
+  for file in "$archive" "$archive.sha256"; do
+    curl -fsSL --proto '=https' --proto-redir '=https' "$url/$file" -o "$file"
+  done
+  sha256sum --check --strict "$archive.sha256"
+  tar --no-same-owner -xzf "$archive"
+  printf 'cd %q\n' "$dir"
+)
 ```
 
----
+Перейдите в каталог командой `cd`, которую напечатал блок. Дальше команды с `./scripts/deploy.sh` выполняются из этого каталога. Контрольная сумма из того же релиза выявляет повреждение файла при передаче. Доверие к источнику зависит от выбранного репозитория и тега. Перед запуском с sudo просмотрите скрипт.
 
-## Подготовка сервера
+## Новая установка с пустой базой
 
-Создать пользователя:
+1. Создайте бота через `/newbot` у [@BotFather](https://t.me/BotFather). При желании задайте команды `parking` и `start` через `/setcommands`.
+2. Подготовьте службу. Установщик создаёт системного пользователя `parking` и оставляет службу выключенной.
 
 ```bash
-sudo useradd --system \
-  --home /opt/parking-bot \
-  --shell /usr/sbin/nologin \
-  parking
+sudo ./scripts/deploy.sh install
+sudoedit /etc/parking-bot/parking.env
 ```
 
-Создать каталог:
+Заполните файл на сервере. Образец содержит пустой токен и вымышленные номера.
+
+```dotenv
+BOT_TOKEN=
+PARKING_SPOTS=A1,A2,B1
+DB_PATH=/var/lib/parking-bot/parking.db
+```
+
+3. Только для первой установки создайте базу и запустите службу.
 
 ```bash
-sudo mkdir -p /opt/parking-bot
-sudo chown parking:parking /opt/parking-bot
+sudo ./scripts/deploy.sh init
+sudo systemctl enable --now parking-bot.service
+sudo systemctl is-active parking-bot.service
 ```
 
-Загрузить бинарник:
+Проверьте `/parking` в Telegram. Для изменения списка мест отредактируйте `PARKING_SPOTS` и перезапустите службу. Новые места добавляются, отсутствующие в списке становятся неактивными. Пробелы по краям и повторы игнорируются. Максимальная длина номера составляет 42 байта с учётом старых кнопок отмены.
+
+## Эксплуатация
+
+| Что | Путь при новой установке |
+| --- | --- |
+| Исполняемый файл | `/usr/local/bin/parking-bot` |
+| Конфигурация, доступ только root | `/etc/parking-bot/parking.env` |
+| База и журнал SQLite | `/var/lib/parking-bot/` |
+| Unit systemd | `/etc/systemd/system/parking-bot.service` |
 
 ```bash
-scp parking-bot root@SERVER_IP:/opt/parking-bot/
+sudo systemctl restart parking-bot.service
+sudo journalctl -u parking-bot.service -n 30 --no-pager
+sudo ./scripts/deploy.sh check
+sudo ./scripts/deploy.sh backup
 ```
 
-Установить права:
+Команда `backup` создаёт новый файл рядом с базой и выводит его путь. Снимок включает зафиксированные изменения из WAL. Проверяются схема, целостность SQLite и внешние ключи. Для регулярной копии можно вызвать установленный бинарник без токена и без каталога релиза.
 
 ```bash
-sudo chown parking:parking /opt/parking-bot/parking-bot
-sudo chmod +x /opt/parking-bot/parking-bot
+sudo -u parking env DB_PATH=/var/lib/parking-bot/parking.db \
+  /usr/local/bin/parking-bot -backup "/var/lib/parking-bot/parking-$(date -u +%Y%m%dT%H%M%SZ).db"
 ```
 
----
+Храните проверенные копии также вне VPS с ограниченным доступом. Планируйте очистку старых снимков. Токен, файлы окружения, базы, журналы и резервные копии должны оставаться за пределами репозитория и релиза.
 
-## Конфигурация
+### Обновление установленного бота
 
-Создать файл:
+Скачайте новый релиз, перейдите в его каталог и выполните команды.
 
 ```bash
-sudo nano /opt/parking-bot/.env
+sudo ./scripts/deploy.sh update
+sudo systemctl is-active parking-bot.service
+sudo journalctl -u parking-bot.service -n 30 --no-pager
 ```
 
-Содержимое:
+Установщик проверяет конфигурацию, останавливает работающий сервис, снимает копию и заменяет бинарник. Предыдущий файл сохраняется с суффиксом `.previous`. При ошибке запуска скрипт пытается вернуть его. Проверьте `/parking` вручную. Существующий unit и конфигурация при обновлении остаются прежними. Поддерживается прежнее расположение в `/opt/parking-bot`.
 
-```env
-BOT_TOKEN=123456789:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-DB_PATH=/opt/parking-bot/parking.db
-```
+## Разработка и публикация
 
-Права:
+Версия Go указана в `go.mod` в репозитории. Для проверки гонок нужен C-компилятор. Для самих релизов используется `CGO_ENABLED=0`.
 
 ```bash
-sudo chown parking:parking /opt/parking-bot/.env
-sudo chmod 600 /opt/parking-bot/.env
+make check
+make release
 ```
 
----
-
-## Настройка systemd
-
-Создать сервис:
-
-```bash
-sudo nano /etc/systemd/system/parking-bot.service
-```
-
-Содержимое:
-
-```ini
-[Unit]
-Description=Parking Telegram Bot
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=parking
-Group=parking
-
-WorkingDirectory=/opt/parking-bot
-EnvironmentFile=/opt/parking-bot/.env
-
-ExecStart=/opt/parking-bot/parking-bot
-
-Restart=always
-RestartSec=5
-
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/opt/parking-bot
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Активировать:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable parking-bot
-sudo systemctl start parking-bot
-```
-
-Проверить статус:
-
-```bash
-sudo systemctl status parking-bot
-```
-
-Посмотреть логи:
-
-```bash
-journalctl -u parking-bot -f
-```
-
----
-
-## Первоначальная настройка мест
-
-Список мест задаётся в коде через:
-
-```go
-store.SeedSpots(ctx, []string{
-    "1",
-    "2",
-    "3",
-    "4",
-    "5",
-    "6",
-})
-```
-
-При запуске отсутствующие места будут автоматически созданы.
-
----
-
-## Обновление приложения
-
-Собрать новую версию:
-
-```bash
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o parking-bot ./cmd/bot
-```
-
-Скопировать на сервер:
-
-```bash
-scp parking-bot root@SERVER_IP:/tmp/parking-bot
-```
-
-Обновить:
-
-```bash
-sudo systemctl stop parking-bot
-
-sudo cp /tmp/parking-bot /opt/parking-bot/parking-bot
-sudo chown parking:parking /opt/parking-bot/parking-bot
-sudo chmod +x /opt/parking-bot/parking-bot
-
-sudo systemctl start parking-bot
-```
-
----
-
-## Хранение данных
-
-База данных:
-
-```text
-/opt/parking-bot/parking.db
-```
-
-SQLite автоматически создаётся при первом запуске.
-
-История бронирований хранится в таблице:
-
-```text
-bookings
-```
-
----
-
-## Резервное копирование
-
-Создать каталог:
-
-```bash
-mkdir -p /opt/parking-bot/backups
-```
-
-Ручной бэкап:
-
-```bash
-sqlite3 /opt/parking-bot/parking.db \
-  ".backup '/opt/parking-bot/backups/parking.db'"
-```
-
-Ежедневный cron:
-
-```bash
-sudo crontab -e
-```
-
-Добавить:
-
-```cron
-0 3 * * * sqlite3 /opt/parking-bot/parking.db ".backup '/opt/parking-bot/backups/parking-$(date +\%F).db'"
-```
-
----
-
-## Защита от гонок
-
-Для предотвращения конфликтов используются уникальные ограничения SQLite:
-
-```sql
-UNIQUE (booking_date, spot_number)
-```
-
-Не позволяет двум пользователям занять одно место.
-
-```sql
-UNIQUE (booking_date, telegram_id)
-```
-
-Не позволяет одному пользователю занять несколько мест.
-
-Даже при одновременном нажатии кнопок разными пользователями консистентность данных сохраняется на уровне БД.
-
----
-
-## Использование
-
-Открыть бот:
-
-```text
-/parking
-```
-
-Возможности:
-
-* посмотреть свободные места;
-* забронировать место;
-* отменить собственную бронь;
-* обновить состояние парковки.
-
-Все действия выполняются через inline-кнопки Telegram.
+Архивы для Linux amd64 и arm64 с контрольными суммами появятся в `dist/`. Для одного варианта используйте `make package GOARCH=amd64`. Для запуска из исходников задайте `BOT_TOKEN`, `PARKING_SPOTS` и при необходимости `DB_PATH` в окружении и выполните `make run`. Используйте отдельного тестового бота. Программа не загружает файлы окружения самостоятельно.
+
+| Режим бинарника | Действие |
+| --- | --- |
+| Без флагов | Запуск с созданием отсутствующей базы. По умолчанию путь равен `parking.db` |
+| `-require-db` | Запуск только с существующей базой, используется в unit |
+| `-init-db` | Создание новой базы с местами без подключения к Telegram |
+| `-check` | Локальная проверка базы, наличия токена и совпадения активных мест с конфигурацией |
+| `-backup FILE` | Создание проверенного снимка без замены существующего файла. Требуется доступ к исходной базе |
+
+GitHub Actions проверяет изменения и собирает архивы. Для публикации отправьте **новый** тег вида `v1.2.3` на проверенный коммит. Например, после подстановки своего номера версии выполните `git tag v1.2.3` и `git push origin v1.2.3`. Сборка проверит точный состав архивов и пустые поля токена и списка мест в шаблоне. В GitHub Releases появятся два архива и два файла `.sha256`. Повторная публикация поверх существующего релиза не выполняется. Доступ к VPS и токен бота для сборки не используются.
